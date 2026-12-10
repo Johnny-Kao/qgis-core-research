@@ -1,0 +1,94 @@
+name: QGIS Research T2 - native candidate comparison
+on:
+  push:
+    branches: [research/nested-formatter-connection-pool]
+    paths: ['.github/workflows/t2-native-candidates.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: 07cadf6f102c52615dc1e9d66c024da370365889
+          path: upstream
+          persist-credentials: false
+      - name: Prepare runner disk
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - name: Build upstream dependency image
+        run: |
+          docker build --build-arg DISTRO_VERSION=26.04 \
+            -f upstream/.docker/qgis3-ubuntu-qt6-build-deps.dockerfile \
+            -t qgis-research-deps upstream
+      - name: Compile and compare native candidates
+        run: |
+          mkdir -p results
+          docker run --rm -e QT_QPA_PLATFORM=offscreen -e XDG_RUNTIME_DIR=/tmp \
+            -e QGIS_CONTINUOUS_INTEGRATION_RUN=true \
+            -v "$PWD/upstream:/root/QGIS" -v "$PWD/research:/research:ro" \
+            -v "$PWD/results:/results" -w /root/QGIS qgis-research-deps \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory /root/QGIS
+              test "$(git rev-parse HEAD)" = 07cadf6f102c52615dc1e9d66c024da370365889
+              cmake -S . -B build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DUSE_ALTERNATE_LINKER=mold -DENABLE_UNITY_BUILDS=ON -DENABLE_TESTS=ON \
+                -DWITH_DESKTOP=OFF -DWITH_GUI=OFF -DWITH_ANALYSIS=OFF -DWITH_BINDINGS=OFF \
+                -DWITH_QGIS_PROCESS=OFF -DWITH_3D=OFF -DWITH_QUICK=OFF \
+                -DWITH_GRASS7=OFF -DWITH_GRASS8=OFF -DWITH_PDAL=OFF \
+                -DWITH_SERVER=OFF -DWITH_HANA=OFF -DWITH_ORACLE=OFF \
+                -DWITH_QTWEBENGINE=OFF -DWITH_INTERNAL_SPATIALINDEX=ON \
+                -DPUSH_TO_CDASH=OFF 2>&1 | tee /results/configure.log
+              targets=(test_core_valuerelationfieldformatter test_core_relationreferencefieldformatter
+                       test_core_expression test_core_featurerequest test_core_connectionpool)
+              regex="^test_core_(valuerelationfieldformatter|relationreferencefieldformatter|expression|featurerequest|connectionpool)$"
+              ctest --test-dir build -N -R "$regex" | tee /results/test-discovery.log
+              printf "candidate\tbuild_status\ttest_status\tbuild_seconds\ttest_seconds\n" > /results/summary.tsv
+              failed=0
+              for candidate in baseline A1 A2 A3 C; do
+                mkdir -p "/results/$candidate"
+                python3 /research/apply_formatter_candidate.py "$candidate"
+                git diff --stat > "/results/$candidate/diff-stat.txt"
+                git diff --check
+                start=$SECONDS
+                set +e
+                cmake --build build --parallel 2 --target "${targets[@]}" > "/results/$candidate/build.log" 2>&1
+                build_rc=$?
+                build_seconds=$((SECONDS-start))
+                test_rc=NA
+                test_seconds=0
+                if [ "$build_rc" -eq 0 ]; then
+                  start=$SECONDS
+                  ctest --test-dir build --output-on-failure --timeout 180 --no-tests=error -R "$regex" > "/results/$candidate/tests.log" 2>&1
+                  test_rc=$?
+                  test_seconds=$((SECONDS-start))
+                fi
+                set -e
+                printf "%s\t%s\t%s\t%s\t%s\n" "$candidate" "$build_rc" "$test_rc" "$build_seconds" "$test_seconds" | tee -a /results/summary.tsv
+                if [ "$build_rc" -ne 0 ] || [ "$test_rc" != 0 ]; then failed=1; fi
+                if [ "$candidate" = baseline ] && [ "$build_rc" -ne 0 ]; then
+                  echo "Baseline build failed; no candidate comparison is valid"
+                  exit 1
+                fi
+              done
+              exit "$failed"
+            '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-candidate-comparison
+          path: results/
+          if-no-files-found: warn

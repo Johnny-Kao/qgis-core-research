@@ -87,7 +87,7 @@ if args.candidate == "C-first-use":
             '  QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );')
     for signature in [
         "PGresult *QgsPostgresConn::PQexec( const QString &query, bool logError, bool retry, const QString &originatorClass, const QString &queryOrigin ) const",
-        "PGresult *QgsPostgresConn::PQprepare( const QString &stmtName, const QString &query, const QString &originatorClass, const QString &queryOrigin )",
+        "PGresult *QgsPostgresConn::PQprepare( const QString &stmtName, const QString &query, int nParams, const Oid *paramTypes, const QString &originatorClass, const QString &queryOrigin )",
         "PGresult *QgsPostgresConn::PQexecPrepared( const QString &stmtName, const QStringList &params, const QString &originatorClass, const QString &queryOrigin )",
         "int QgsPostgresConn::PQsendQuery( const QString &query )",
         "void QgsPostgresConn::PQfinish()",

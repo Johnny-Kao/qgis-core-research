@@ -1,0 +1,56 @@
+name: QGIS Research T1 - compatibility matrix
+on:
+  push:
+    branches: [research/nested-formatter-connection-pool]
+    paths: ['.github/workflows/t1-compatibility-matrix.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: formatter-expression
+            suites: test_qgsfieldformatters.py test_qgsexpression.py
+          - group: feature-lifecycle
+            suites: test_qgsfeaturerequest.py test_qgsfeatureiterator.py
+          - group: relations
+            suites: test_qgsrelation.py test_qgsrelationmanager.py test_qgspolymorphicrelation.py test_qgsprojectrelationmanager.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: 07cadf6f102c52615dc1e9d66c024da370365889
+          persist-credentials: false
+      - name: Run all native suites independently
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          docker pull qgis/qgis:4.4-resolute
+          docker image inspect qgis/qgis:4.4-resolute --format '{{json .RepoDigests}}'
+          mkdir -p results
+          docker run --rm -e QT_QPA_PLATFORM=offscreen -e QGIS_PREFIX_PATH=/usr \
+            -e SUITES -v "$PWD:/src:ro" -v "$PWD/results:/results" -w /src qgis/qgis:4.4-resolute \
+            bash -lc '
+              set -o pipefail
+              python3 -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION); assert Qgis.QGIS_VERSION.startswith(\"4.4.0\")" || exit 1
+              failed=0
+              for suite in $SUITES; do
+                start=$SECONDS
+                timeout 7m python3 -u "tests/src/python/$suite" -v > "/results/$suite.log" 2>&1
+                rc=$?
+                printf "%s\t%s\t%s\n" "$suite" "$rc" "$((SECONDS-start))" | tee -a /results/summary.tsv
+                if [ "$rc" -ne 0 ]; then failed=1; fi
+              done
+              exit "$failed"
+            '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compatibility-${{ matrix.group }}
+          path: results/
+          if-no-files-found: warn

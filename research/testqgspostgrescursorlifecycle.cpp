@@ -1,0 +1,168 @@
+// Research-only native regression: pending edits must survive an unrelated undo.
+#include "qgsapplication.h"
+#include "qgsdatasourceuri.h"
+#include "qgsfeature.h"
+#include "qgsfeatureiterator.h"
+#include "qgsproject.h"
+#include "qgsvectorlayer.h"
+#include "qgstest.h"
+
+#include <QElapsedTimer>
+#include <QUndoStack>
+#include <memory>
+
+using namespace Qt::StringLiterals;
+
+class TestQgsPostgresCursorLifecycle : public QObject
+{
+  Q_OBJECT
+private slots:
+  void initTestCase()
+  {
+    QgsApplication::init();
+    QgsApplication::initQgis();
+  }
+
+  void cleanup()
+  {
+    QgsProject::instance()->clear();
+  }
+
+  void cleanupTestCase()
+  {
+    QgsApplication::exitQgis();
+  }
+
+  void testLifecycle_data()
+  {
+    QTest::addColumn<int>( "mode" );
+    QTest::addColumn<QString>( "reader" );
+    QTest::addColumn<bool>( "commit" );
+    QTest::addColumn<int>( "fid" );
+    int fid = 1;
+    for ( int mode = 0; mode < 3; ++mode )
+      for ( const QString &reader : { u"none"_s, u"finished"_s, u"close"_s, u"fetch"_s, u"rewind"_s, u"older"_s } )
+        for ( const bool commit : { false, true } )
+        {
+          const QByteArray name = u"%1-%2-%3"_s.arg( mode ).arg( reader ).arg( commit ? u"commit"_s : u"rollback"_s ).toUtf8();
+          QTest::newRow( name.constData() ) << mode << reader << commit << fid;
+          fid += 2;
+        }
+  }
+
+  void testLifecycle()
+  {
+    QFETCH( int, mode );
+    QFETCH( QString, reader );
+    QFETCH( bool, commit );
+    QFETCH( int, fid );
+
+    const Qgis::TransactionMode modes[] = {
+      Qgis::TransactionMode::Disabled,
+      Qgis::TransactionMode::AutomaticGroups,
+      Qgis::TransactionMode::BufferedGroups
+    };
+    auto *project = QgsProject::instance();
+    project->setTransactionMode( modes[mode] );
+    auto makeLayer = []( const QString &table )
+    {
+      QgsDataSourceUri uri( u"service=qgis_test"_s );
+      uri.setDataSource( u"qgis_test"_s, table, u"geom"_s, QString(), u"id"_s );
+      return new QgsVectorLayer( uri.uri( false ), table, u"postgres"_s );
+    };
+    auto *a = makeLayer( u"research_tx_a"_s );
+    auto *b = makeLayer( u"research_tx_b"_s );
+    project->addMapLayers( { a, b } );
+    QVERIFY( a->isValid() );
+    QVERIFY( b->isValid() );
+    std::unique_ptr<QgsVectorLayer> observer( makeLayer( u"research_tx_a"_s ) );
+    QVERIFY( observer->isValid() );
+    auto label = []( QgsVectorLayer *layer, QgsFeatureId id )
+    {
+      return layer->getFeature( id ).attribute( u"label"_s ).toString();
+    };
+    auto edit = [&]( QgsFeatureId id, const QString &value )
+    {
+      a->beginEditCommand( u"Research edit"_s );
+      const bool ok = a->changeAttributeValue( id, a->fields().indexOf( u"label"_s ), value );
+      if ( ok )
+        a->endEditCommand();
+      else
+        a->destroyEditCommand();
+      return ok;
+    };
+    QCOMPARE( label( observer.get(), fid ), u"original"_s );
+    QCOMPARE( label( observer.get(), fid + 1 ), u"original"_s );
+    QVERIFY( a->startEditing() );
+    QVERIFY( edit( fid, u"pending"_s ) );
+    QgsFeatureIterator iterator;
+    QgsFeature feature;
+    if ( reader == u"older"_s )
+    {
+      iterator = a->getFeatures();
+      QVERIFY( iterator.nextFeature( feature ) );
+    }
+    QVERIFY( edit( fid + 1, u"second"_s ) );
+    QCOMPARE( label( observer.get(), fid ), u"original"_s );
+    if ( reader != u"none"_s && reader != u"older"_s )
+    {
+      iterator = a->getFeatures();
+      QVERIFY( iterator.nextFeature( feature ) );
+      if ( reader == u"finished"_s )
+        iterator.close();
+    }
+    a->undoStack()->undo();
+    if ( reader == u"fetch"_s || reader == u"older"_s )
+    {
+      int rows = 1;
+      while ( iterator.nextFeature( feature ) )
+        ++rows;
+      qInfo() << "ITERATOR_ROWS" << reader << rows;
+      if ( reader == u"older"_s )
+        QCOMPARE( rows, 2501 );
+    }
+    if ( reader == u"rewind"_s )
+    {
+      const bool rewound = iterator.rewind();
+      qInfo() << "REWIND" << rewound;
+      if ( mode == 1 )
+        QVERIFY( !rewound );
+    }
+    iterator.close();
+
+    // The first edit predates the savepoint for the second edit.
+    QCOMPARE( label( a, fid ), u"pending"_s );
+    QCOMPARE( label( a, fid + 1 ), u"original"_s );
+    QCOMPARE( label( observer.get(), fid ), u"original"_s );
+    QCOMPARE( label( observer.get(), fid + 1 ), u"original"_s );
+    a->undoStack()->redo();
+    QCOMPARE( label( a, fid ), u"pending"_s );
+    QCOMPARE( label( a, fid + 1 ), u"second"_s );
+    QCOMPARE( label( observer.get(), fid ), u"original"_s );
+    QCOMPARE( label( observer.get(), fid + 1 ), u"original"_s );
+    QElapsedTimer timer;
+    timer.start();
+    auto fresh = b->getFeatures();
+    int rows = 0;
+    while ( fresh.nextFeature( feature ) )
+      ++rows;
+    fresh.close();
+    QCOMPARE( rows, 2501 );
+    qInfo() << "FRESH_READ_NS" << mode << reader << timer.nsecsElapsed();
+    if ( commit )
+    {
+      QVERIFY( a->commitChanges() );
+      QCOMPARE( label( observer.get(), fid ), u"pending"_s );
+      QCOMPARE( label( observer.get(), fid + 1 ), u"second"_s );
+    }
+    else
+    {
+      QVERIFY( a->rollBack() );
+      QCOMPARE( label( observer.get(), fid ), u"original"_s );
+      QCOMPARE( label( observer.get(), fid + 1 ), u"original"_s );
+    }
+  }
+};
+
+QGSTEST_MAIN( TestQgsPostgresCursorLifecycle )
+#include "testqgspostgrescursorlifecycle.moc"

@@ -1,6 +1,8 @@
 // Research-only native regression: pending edits must survive an unrelated undo.
 #include "qgsapplication.h"
 #include "qgsdatasourceuri.h"
+#include "qgsdbquerylog.h"
+#include "qgsfeaturerequest.h"
 #include "qgsfeature.h"
 #include "qgsfeatureiterator.h"
 #include "qgsproject.h"
@@ -8,7 +10,10 @@
 #include "qgsvectordataprovider.h"
 #include "qgstest.h"
 
+#include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QEvent>
+#include <algorithm>
 #include <QUndoStack>
 #include <memory>
 
@@ -166,6 +171,85 @@ private slots:
     if ( reader == u"rewind"_s )
       QCOMPARE( rewound, mode != 1 );
   }
+  void benchmarkReads_data()
+  {
+    QTest::addColumn<int>( "mode" );
+    QTest::addColumn<int>( "limit" );
+    for ( int mode = 0; mode < 3; ++mode )
+      for ( const int limit : { 20, 2501 } )
+        QTest::newRow( u"%1-%2"_s.arg( mode ).arg( limit ).toUtf8().constData() ) << mode << limit;
+  }
+
+  void benchmarkReads()
+  {
+    QFETCH( int, mode );
+    QFETCH( int, limit );
+    const Qgis::TransactionMode modes[] = {
+      Qgis::TransactionMode::Disabled,
+      Qgis::TransactionMode::AutomaticGroups,
+      Qgis::TransactionMode::BufferedGroups
+    };
+    auto *project = QgsProject::instance();
+    project->setTransactionMode( modes[mode] );
+    QgsDataSourceUri uri( u"service=qgis_test"_s );
+    uri.setDataSource( u"qgis_test"_s, u"research_tx_b"_s, u"geom"_s, QString(), u"id"_s );
+    auto *layer = new QgsVectorLayer( uri.uri( false ), u"benchmark"_s, u"postgres"_s );
+    project->addMapLayer( layer );
+    QVERIFY( layer->isValid() );
+    QVERIFY( layer->startEditing() );
+    auto read = [&]()
+    {
+      QgsFeatureRequest request;
+      request.setLimit( limit );
+      auto it = layer->dataProvider()->getFeatures( request );
+      QgsFeature f;
+      int rows = 0;
+      while ( it.nextFeature( f ) )
+        ++rows;
+      it.close();
+      return rows;
+    };
+    for ( int i = 0; i < 3; ++i )
+      QCOMPARE( read(), limit );
+
+    // Measure timing without query logging, then count the same read workload.
+    QList<qint64> times;
+    for ( int i = 0; i < 30; ++i )
+    {
+      QElapsedTimer timer;
+      timer.start();
+      const int rows = read();
+      times.append( timer.nsecsElapsed() );
+      QCOMPARE( rows, limit );
+    }
+    std::sort( times.begin(), times.end() );
+    int probes = 0;
+    int queries = 0;
+    int totalRows = 0;
+    auto *logger = QgsApplication::databaseQueryLog();
+    const auto connection = QObject::connect( logger, &QgsDatabaseQueryLog::queryStarted, this,
+      [&]( const QgsDatabaseQueryLogEntry &entry )
+      {
+        if ( entry.provider == u"postgres"_s )
+        {
+          ++queries;
+          if ( entry.query.contains( u"pg_catalog.pg_cursors"_s, Qt::CaseInsensitive ) )
+            ++probes;
+        }
+      } );
+    QgsDatabaseQueryLog::setEnabled( true );
+    for ( int i = 0; i < 10; ++i )
+      totalRows += read();
+    QgsDatabaseQueryLog::setEnabled( false );
+    QCoreApplication::sendPostedEvents( logger, QEvent::MetaCall );
+    QObject::disconnect( connection );
+    QCOMPARE( totalRows, 10 * limit );
+    QVERIFY( queries > 0 );
+    qInfo() << "CURSOR_BENCH" << mode << limit << "median_ns" << ( times[14] + times[15] ) / 2
+            << "p95_ns" << times[28] << "queries_10" << queries << "probes_10" << probes;
+    QVERIFY( layer->rollBack() );
+  }
+
 };
 
 QGSTEST_MAIN( TestQgsPostgresCursorLifecycle )

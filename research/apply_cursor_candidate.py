@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 parser = argparse.ArgumentParser()
-parser.add_argument("candidate", choices=["baseline", "A-close", "B-operations"])
+parser.add_argument("candidate", choices=["baseline", "A-close", "B-operations", "C-first-use"])
 args = parser.parse_args()
 root = Path.cwd()
 base = "src/providers/postgres/"
@@ -44,7 +44,7 @@ replace(paths[1], '  if ( !LoggedPQexecNR( u"QgsPostgresConn"_s, u"CLOSE %1%2"_s
         '    return true;\n\n'
         '  if ( !LoggedPQexecNR( u"QgsPostgresConn"_s, u"CLOSE %1%2"_s.arg( cursorName, postStr ) ) )')
 
-if args.candidate == "B-operations":
+if args.candidate in ("B-operations", "C-first-use"):
     replace(paths[2], "      lock();\n\n      QgsDatabaseQueryLogWrapper logWrapper { fetch,",
             "      lock();\n"
             "      if ( mConn->transactionCursorMissing( mCursorName ) )\n"
@@ -66,3 +66,31 @@ if args.candidate == "B-operations":
             '  unlock();\n'
             '  if ( !success )\n'
             '    return false;')
+
+
+if args.candidate == "C-first-use":
+    # A successful DECLARE proves existence only until the next SQL operation.
+    # Invalidate before every execution path, including prepare/async queries.
+    # Do not assume a particular savepoint entry point or cache across FETCH.
+    replace(paths[0], "    int mOpenCursors = 0;",
+            "    int mOpenCursors = 0;\n"
+            "    mutable QString mJustDeclaredTransactionCursor;")
+    replace(paths[1], '  return LoggedPQexecNR( "QgsPostgresConn", u"%1DECLARE %2 BINARY CURSOR%3 FOR %4"_s.arg( preStr, cursorName, !mTransaction ? QString() : u" WITH HOLD"_s, sql ) );',
+            '  const bool success = LoggedPQexecNR( "QgsPostgresConn", u"%1DECLARE %2 BINARY CURSOR%3 FOR %4"_s.arg( preStr, cursorName, !mTransaction ? QString() : u" WITH HOLD"_s, sql ) );\n'
+            '  if ( success && mTransaction && ::PQtransactionStatus( mConn ) == PQTRANS_INTRANS )\n'
+            '    mJustDeclaredTransactionCursor = cursorName;\n'
+            '  return success;')
+    replace(paths[1],
+            '  QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );',
+            '  if ( mJustDeclaredTransactionCursor == cursorName )\n'
+            '    return false;\n\n'
+            '  QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );')
+    for signature in [
+        "PGresult *QgsPostgresConn::PQexec( const QString &query, bool logError, bool retry, const QString &originatorClass, const QString &queryOrigin ) const",
+        "PGresult *QgsPostgresConn::PQprepare( const QString &stmtName, const QString &query, const QString &originatorClass, const QString &queryOrigin )",
+        "PGresult *QgsPostgresConn::PQexecPrepared( const QString &stmtName, const QStringList &params, const QString &originatorClass, const QString &queryOrigin )",
+        "int QgsPostgresConn::PQsendQuery( const QString &query )",
+        "void QgsPostgresConn::PQfinish()",
+    ]:
+        old = signature + "\n{\n  QMutexLocker locker( &mLock );"
+        replace(paths[1], old, old + "\n  mJustDeclaredTransactionCursor.clear();")

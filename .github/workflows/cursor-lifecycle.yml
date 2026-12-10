@@ -70,7 +70,7 @@ jobs:
               ctest --test-dir build -N -R "$native|$compatibility" | tee /results/test-discovery.log
               printf "candidate\tbuild_rc\tnative_rc\tcompatibility_rc\tbuild_seconds\ttest_seconds\n" > /results/summary.tsv
               failed=0
-              for candidate in baseline A-close B-operations; do
+              for candidate in baseline B-operations C-first-use; do
                 mkdir -p "/results/$candidate"
                 python3 /research/apply_cursor_candidate.py "$candidate"
                 git diff --stat -- src/providers/postgres > "/results/$candidate/diff-stat.txt"
@@ -98,13 +98,13 @@ jobs:
                 set -e
                 test_seconds=$((SECONDS-start))
                 printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$candidate" "$build_rc" "$native_rc" "$compatibility_rc" "$build_seconds" "$test_seconds" | tee -a /results/summary.tsv
-                grep -E "FAIL!|Totals:|ITERATOR_ROWS|FRESH_READ_NS|REWIND" "/results/$candidate/native.log" | tail -n 100 || true
+                grep -E "FAIL!|Totals:|ITERATOR_ROWS|FRESH_READ_NS|REWIND|CURSOR_BENCH" "/results/$candidate/native.log" | tail -n 100 || true
                 if [ "$compatibility_rc" -ne 0 ]; then failed=1; fi
                 if [ "$candidate" = baseline ] && [ "$native_rc" -eq 0 ]; then
                   echo "Unexpected baseline GREEN: inspect reproduction"
                   failed=1
                 fi
-                if [ "$candidate" = B-operations ] && [ "$native_rc" -ne 0 ]; then failed=1; fi
+                if [ "$candidate" != baseline ] && [ "$native_rc" -ne 0 ]; then failed=1; fi
               done
               exit "$failed"
             '

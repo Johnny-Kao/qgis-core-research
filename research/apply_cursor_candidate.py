@@ -34,7 +34,7 @@ replace(paths[1], "bool QgsPostgresConn::closeCursor( const QString &cursorName 
   if ( !mTransaction || ::PQtransactionStatus( mConn ) != PQTRANS_INTRANS )
     return false;
 
-  const QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );
+  QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );
   return result.PQresultStatus() == PGRES_TUPLES_OK && result.PQntuples() == 0;
 }
 

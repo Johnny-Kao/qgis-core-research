@@ -1,0 +1,117 @@
+name: QGIS Research T4 - ordinary formatter workload comparison
+on:
+  push:
+    branches: [research/nested-formatter-connection-pool]
+    paths: ['.github/workflows/t4-ordinary-formatter.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: 07cadf6f102c52615dc1e9d66c024da370365889
+          path: upstream
+          persist-credentials: false
+      - name: Prepare runner disk
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - name: Build upstream dependency image
+        run: |
+          docker build --build-arg DISTRO_VERSION=26.04 \
+            -f upstream/.docker/qgis3-ubuntu-qt6-build-deps.dockerfile \
+            -t qgis-research-deps upstream
+      - name: Start isolated upstream PostgreSQL fixture
+        working-directory: upstream
+        run: QGIS_WORKSPACE="$PWD" docker compose -p qgis-research -f .docker/docker-compose-testing-postgres.yml up -d --build postgres
+      - name: Compile and compare native candidates
+        run: |
+          mkdir -p results
+          docker run --rm --network qgis-research_default -e QT_QPA_PLATFORM=offscreen -e XDG_RUNTIME_DIR=/tmp \
+            -e PGHOST=postgres -e PGUSER=docker -e PGPASSWORD=docker -e PGDATABASE=postgres \
+            -e QGIS_CONTINUOUS_INTEGRATION_RUN=true \
+            -v "$PWD/upstream:/root/QGIS" -v "$PWD/research:/research:ro" \
+            -v "$PWD/results:/results" -w /root/QGIS qgis-research-deps \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory /root/QGIS
+              if ! command -v psql >/dev/null; then apt-get update -qq && apt-get install -y -qq postgresql-client; fi
+              for attempt in $(seq 1 60); do pg_isready -h postgres -U docker && break; sleep 2; done
+              pg_isready -h postgres -U docker
+              export PGSERVICEFILE=/tmp/qgis-pg-service.conf
+              printf "[qgis_test]\nhost=postgres\nport=5432\ndbname=qgis_test\nuser=docker\npassword=docker\n" > "$PGSERVICEFILE"
+              test "$(git rev-parse HEAD)" = 07cadf6f102c52615dc1e9d66c024da370365889
+              if ! test -x /usr/bin/time; then apt-get update -qq && apt-get install -y -qq time; fi
+              cp /research/testqgsformatterordinary.cpp tests/src/core/
+              printf "\nadd_qgis_test(testqgsformatterordinary.cpp MODULE core LINKEDLIBRARIES qgis_core)\n" >> tests/src/core/CMakeLists.txt
+              sh tests/testdata/provider/testdata_pg.sh > /results/fixture.log 2>&1
+              psql -v ON_ERROR_STOP=1 -d qgis_test -f /research/ordinary_formatter_fixture.sql >> /results/fixture.log 2>&1
+              cmake -S . -B build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DUSE_ALTERNATE_LINKER=mold -DENABLE_UNITY_BUILDS=ON -DENABLE_TESTS=ON -DENABLE_PGTEST=ON \
+                -DWITH_DESKTOP=OFF -DWITH_GUI=OFF -DWITH_ANALYSIS=OFF -DWITH_BINDINGS=OFF \
+                -DWITH_QGIS_PROCESS=OFF -DWITH_3D=OFF -DWITH_QUICK=OFF \
+                -DWITH_GRASS7=OFF -DWITH_GRASS8=OFF -DWITH_PDAL=OFF \
+                -DWITH_SERVER=OFF -DWITH_HANA=OFF -DWITH_ORACLE=OFF \
+                -DWITH_QTWEBENGINE=OFF -DWITH_INTERNAL_SPATIALINDEX=ON \
+                -DPUSH_TO_CDASH=OFF 2>&1 | tee /results/configure.log
+              targets=(test_core_formatterordinary resources translations provider_postgres)
+              regex="^test_core_formatterordinary$"
+              cmake --build build --target help > /results/build-targets.log
+              ctest --test-dir build -N -R "$regex" | tee /results/test-discovery.log
+              printf "candidate\tbuild_status\ttest_status\tbuild_seconds\ttest_seconds\n" > /results/summary.tsv
+              failed=0
+              for candidate in baseline A1 A2 A3 C; do
+                mkdir -p "/results/$candidate"
+                python3 /research/apply_formatter_candidate.py "$candidate"
+                git diff --stat -- src/core/fieldformatter > "/results/$candidate/diff-stat.txt"
+                git diff --check -- src/core/fieldformatter
+                start=$SECONDS
+                set +e
+                cmake --build build --parallel 2 --target "${targets[@]}" > "/results/$candidate/build.log" 2>&1
+                build_rc=$?
+                build_seconds=$((SECONDS-start))
+                test_rc=NA
+                test_seconds=0
+                if [ "$build_rc" -eq 0 ]; then
+                  start=$SECONDS
+                  test_rc=0
+                  for scenario in memory-1000 memory-10000 postgres-1000 postgres-10000; do
+                    timeout 90s /usr/bin/time -v -o "/results/$candidate/$scenario.resources" build/output/bin/test_core_formatterordinary "testOrdinary:$scenario" > "/results/$candidate/$scenario.log" 2>&1
+                    rc=$?
+                    printf "%s\t%s\t%s\n" "$candidate" "$scenario" "$rc" | tee -a /results/scenarios.tsv
+                    if [ "$rc" -ne 0 ]; then test_rc=1; fi
+                  done
+                  test_seconds=$((SECONDS-start))
+                fi
+                set -e
+                printf "%s\t%s\t%s\t%s\t%s\n" "$candidate" "$build_rc" "$test_rc" "$build_seconds" "$test_seconds" | tee -a /results/summary.tsv
+                if [ "$build_rc" -ne 0 ] || [ "$test_rc" != "0" ]; then failed=1; fi
+                if [ "$candidate" = baseline ] && [ "$build_rc" -ne 0 ]; then
+                  echo "Baseline build failed; no candidate comparison is valid"
+                  exit 1
+                fi
+              done
+              exit "$failed"
+            '
+      - name: Database diagnostics
+        if: always()
+        working-directory: upstream
+        run: QGIS_WORKSPACE="$PWD" docker compose -p qgis-research -f .docker/docker-compose-testing-postgres.yml logs --tail=60 postgres
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-formatter-candidate-comparison
+          path: results/
+          if-no-files-found: warn

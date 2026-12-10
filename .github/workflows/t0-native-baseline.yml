@@ -1,0 +1,104 @@
+name: QGIS Research T0 - native baseline
+on:
+  push:
+    branches: [research/nested-formatter-connection-pool]
+    paths: ['.github/workflows/t0-native-baseline.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: release-4.4.0, ref: a54f150c590e1dbc5c44b41ed90381f0a1567435 }
+          - { label: master, ref: 99e3570441020226f44dcb8c9853999fd42d7bae }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Record native source and test contracts
+        env:
+          EXPECTED_SHA: ${{ matrix.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          python3 - <<'PY'
+          from pathlib import Path
+          paths = [
+              "src/core/fieldformatter/qgsvaluerelationfieldformatter.cpp",
+              "src/core/fieldformatter/qgsrelationreferencefieldformatter.cpp",
+              "src/core/expression/qgsexpressionfunction.cpp",
+              "src/core/qgsconnectionpool.h",
+              "src/core/qgsfeaturerequest.h",
+              "tests/src/python/test_qgsfieldformatters.py",
+              "tests/src/python/test_qgsrelationpostgres.py",
+              "tests/src/python/test_provider_postgres.py",
+          ]
+          for name in paths:
+              p = Path(name)
+              assert p.is_file(), name
+              s = p.read_text()
+              print(name, "lines", len(s.splitlines()), "nested API references", s.count("setRequestMayBeNested"), "timeout references", s.count("setTimeout"))
+          PY
+  native-formatter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: a54f150c590e1dbc5c44b41ed90381f0a1567435
+          path: upstream
+          persist-credentials: false
+      - name: Run upstream formatter suite on published QGIS image
+        run: |
+          docker pull qgis/qgis:4.4-resolute
+          docker image inspect qgis/qgis:4.4-resolute --format '{{json .RepoDigests}}'
+          docker run --rm -e QT_QPA_PLATFORM=offscreen -e QGIS_PREFIX_PATH=/usr \
+            -v "$PWD/upstream:/src" -w /src qgis/qgis:4.4-resolute \
+            bash -lc 'python3 -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION); assert Qgis.QGIS_VERSION.startswith(\"4.4.0\")" && timeout 12m python3 -u tests/src/python/test_qgsfieldformatters.py -v'
+  native-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: a54f150c590e1dbc5c44b41ed90381f0a1567435
+          path: upstream
+          persist-credentials: false
+      - name: Start upstream PostgreSQL fixture
+        working-directory: upstream
+        run: |
+          docker pull qgis/qgis:4.4-resolute
+          docker image inspect qgis/qgis:4.4-resolute --format '{{json .RepoDigests}}'
+          docker tag qgis/qgis:4.4-resolute qgis3-build-deps-binary-image
+          QGIS_WORKSPACE="$PWD" docker compose -f .docker/docker-compose-testing-postgres.yml up -d --build postgres
+      - name: Run upstream PostgreSQL relation and provider suites
+        working-directory: upstream
+        run: |
+          QGIS_WORKSPACE="$PWD" docker compose -f .docker/docker-compose-testing-postgres.yml run --rm \
+            -e QT_QPA_PLATFORM=offscreen -e QGIS_PREFIX_PATH=/usr \
+            -e PGHOST=postgres -e PGUSER=docker -e PGPASSWORD=docker \
+            qgis-deps bash -lc '
+              set -e
+              cd /root/QGIS
+              python3 -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION); assert Qgis.QGIS_VERSION.startswith(\"4.4.0\")"
+              if ! command -v psql; then apt-get update -qq && apt-get install -y -qq postgresql-client; fi
+              for i in $(seq 1 60); do pg_isready -h postgres -U docker && break; sleep 2; done
+              pg_isready -h postgres -U docker
+              export PGSERVICEFILE=/tmp/qgis-pg-service.conf
+              printf "[qgis_test]\nhost=postgres\nport=5432\ndbname=qgis_test\nuser=docker\npassword=docker\n" > "$PGSERVICEFILE"
+              sh tests/testdata/provider/testdata_pg.sh
+              timeout 5m python3 -u tests/src/python/test_qgsrelationpostgres.py -v
+              timeout 15m python3 -u tests/src/python/test_provider_postgres.py -v
+            '
+      - name: Database diagnostics
+        if: always()
+        working-directory: upstream
+        run: QGIS_WORKSPACE="$PWD" docker compose -f .docker/docker-compose-testing-postgres.yml logs --tail=60 postgres

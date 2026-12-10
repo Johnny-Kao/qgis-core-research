@@ -2,7 +2,7 @@ name: QGIS Research T4 - ordinary formatter workload comparison
 on:
   push:
     branches: [research/nested-formatter-connection-pool]
-    paths: ['.github/workflows/t4-ordinary-formatter.yml']
+    paths: ['.github/workflows/t4-ordinary-formatter.yml', 'research/testqgsformatterordinary.cpp', 'research/ordinary_formatter_fixture.sql']
   workflow_dispatch:
 permissions:
   contents: read

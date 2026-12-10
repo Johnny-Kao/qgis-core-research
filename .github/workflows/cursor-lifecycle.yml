@@ -1,0 +1,120 @@
+name: QGIS Research - PostgreSQL cursor lifecycle
+on:
+  push:
+    branches: [research/postgres-cursor-transaction-lifecycle]
+    paths: ['.github/workflows/cursor-lifecycle.yml', 'research/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: 07cadf6f102c52615dc1e9d66c024da370365889
+          path: upstream
+          persist-credentials: false
+      - name: Prepare runner disk
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - name: Build upstream dependency image
+        run: |
+          docker build --build-arg DISTRO_VERSION=26.04 \
+            -f upstream/.docker/qgis3-ubuntu-qt6-build-deps.dockerfile \
+            -t qgis-research-deps upstream
+      - name: Start isolated upstream PostgreSQL fixture
+        working-directory: upstream
+        run: QGIS_WORKSPACE="$PWD" docker compose -p qgis-research -f .docker/docker-compose-testing-postgres.yml up -d --build postgres
+      - name: Compile and compare native candidates
+        run: |
+          mkdir -p results
+          docker run --rm --network qgis-research_default -e QT_QPA_PLATFORM=offscreen -e XDG_RUNTIME_DIR=/tmp \
+            -e PGHOST=postgres -e PGUSER=docker -e PGPASSWORD=docker -e PGDATABASE=postgres \
+            -e QGIS_CONTINUOUS_INTEGRATION_RUN=true \
+            -v "$PWD/upstream:/root/QGIS" -v "$PWD/research:/research:ro" \
+            -v "$PWD/results:/results" -w /root/QGIS qgis-research-deps \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory /root/QGIS
+              if ! command -v psql >/dev/null; then apt-get update -qq && apt-get install -y -qq postgresql-client; fi
+              for attempt in $(seq 1 60); do pg_isready -h postgres -U docker && break; sleep 2; done
+              pg_isready -h postgres -U docker
+              export PGSERVICEFILE=/tmp/qgis-pg-service.conf
+              printf "[qgis_test]\nhost=postgres\nport=5432\ndbname=qgis_test\nuser=docker\npassword=docker\n" > "$PGSERVICEFILE"
+              test "$(git rev-parse HEAD)" = 07cadf6f102c52615dc1e9d66c024da370365889
+              cp /research/testqgspostgrescursorlifecycle.cpp tests/src/core/
+              printf "\nadd_qgis_test(testqgspostgrescursorlifecycle.cpp MODULE core LINKEDLIBRARIES qgis_core)\n" >> tests/src/core/CMakeLists.txt
+              cmake -S . -B build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+                -DUSE_ALTERNATE_LINKER=mold -DENABLE_UNITY_BUILDS=ON -DENABLE_TESTS=ON -DENABLE_PGTEST=ON \
+                -DWITH_DESKTOP=OFF -DWITH_GUI=OFF -DWITH_ANALYSIS=OFF -DWITH_BINDINGS=OFF \
+                -DWITH_QGIS_PROCESS=OFF -DWITH_3D=OFF -DWITH_QUICK=OFF \
+                -DWITH_GRASS7=OFF -DWITH_GRASS8=OFF -DWITH_PDAL=OFF \
+                -DWITH_SERVER=OFF -DWITH_HANA=OFF -DWITH_ORACLE=OFF \
+                -DWITH_QTWEBENGINE=OFF -DWITH_INTERNAL_SPATIALINDEX=ON \
+                -DPUSH_TO_CDASH=OFF 2>&1 | tee /results/configure.log
+              targets=(test_core_postgrescursorlifecycle resources translations provider_postgres
+                       test_provider_postgresprovider test_provider_postgresconn)
+              compatibility="^test_provider_(postgresprovider|postgresconn)$"
+              native="^test_core_postgrescursorlifecycle$"
+              ctest --test-dir build -N -R "$native|$compatibility" | tee /results/test-discovery.log
+              printf "candidate\tbuild_rc\tnative_rc\tcompatibility_rc\tbuild_seconds\ttest_seconds\n" > /results/summary.tsv
+              failed=0
+              for candidate in baseline A-close B-operations; do
+                mkdir -p "/results/$candidate"
+                python3 /research/apply_cursor_candidate.py "$candidate"
+                git diff --stat -- src/providers/postgres > "/results/$candidate/diff-stat.txt"
+                git diff --check -- src/providers/postgres
+                start=$SECONDS
+                set +e
+                cmake --build build --parallel 2 --target "${targets[@]}" > "/results/$candidate/build.log" 2>&1
+                build_rc=$?
+                set -e
+                build_seconds=$((SECONDS-start))
+                if [ "$build_rc" -ne 0 ]; then
+                  printf "%s\t%s\tNA\tNA\t%s\t0\n" "$candidate" "$build_rc" "$build_seconds" | tee -a /results/summary.tsv
+                  if [ "$candidate" = baseline ]; then exit 1; fi
+                  failed=1
+                  continue
+                fi
+                sh tests/testdata/provider/testdata_pg.sh > "/results/$candidate/fixture.log" 2>&1
+                psql -v ON_ERROR_STOP=1 -d qgis_test -f /research/cursor_fixture.sql >> "/results/$candidate/fixture.log" 2>&1
+                start=$SECONDS
+                set +e
+                ctest --test-dir build -V --timeout 180 --no-tests=error -R "$native" > "/results/$candidate/native.log" 2>&1
+                native_rc=$?
+                ctest --test-dir build -V --timeout 180 --no-tests=error -R "$compatibility" > "/results/$candidate/compatibility.log" 2>&1
+                compatibility_rc=$?
+                set -e
+                test_seconds=$((SECONDS-start))
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$candidate" "$build_rc" "$native_rc" "$compatibility_rc" "$build_seconds" "$test_seconds" | tee -a /results/summary.tsv
+                grep -E "FAIL!|Totals:|ITERATOR_ROWS|FRESH_READ_NS|REWIND" "/results/$candidate/native.log" | tail -n 100 || true
+                if [ "$compatibility_rc" -ne 0 ]; then failed=1; fi
+                if [ "$candidate" = baseline ] && [ "$native_rc" -eq 0 ]; then
+                  echo "Unexpected baseline GREEN: inspect reproduction"
+                  failed=1
+                fi
+                if [ "$candidate" = B-operations ] && [ "$native_rc" -ne 0 ]; then failed=1; fi
+              done
+              exit "$failed"
+            '
+      - name: Database diagnostics
+        if: always()
+        working-directory: upstream
+        run: QGIS_WORKSPACE="$PWD" docker compose -p qgis-research -f .docker/docker-compose-testing-postgres.yml logs --tail=60 postgres
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-cursor-lifecycle-comparison
+          path: results/
+          if-no-files-found: warn

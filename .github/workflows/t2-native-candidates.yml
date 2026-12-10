@@ -53,8 +53,10 @@ jobs:
                 -DWITH_QTWEBENGINE=OFF -DWITH_INTERNAL_SPATIALINDEX=ON \
                 -DPUSH_TO_CDASH=OFF 2>&1 | tee /results/configure.log
               targets=(test_core_valuerelationfieldformatter test_core_relationreferencefieldformatter
-                       test_core_expression test_core_featurerequest test_core_connectionpool)
+                       test_core_expression test_core_featurerequest test_core_connectionpool
+                       resources translations provider_mdal provider_postgres)
               regex="^test_core_(valuerelationfieldformatter|relationreferencefieldformatter|expression|featurerequest|connectionpool)$"
+              cmake --build build --target help > /results/build-targets.log
               ctest --test-dir build -N -R "$regex" | tee /results/test-discovery.log
               printf "candidate\tbuild_status\ttest_status\tbuild_seconds\ttest_seconds\n" > /results/summary.tsv
               failed=0

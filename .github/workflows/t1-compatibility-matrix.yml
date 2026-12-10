@@ -34,7 +34,7 @@ jobs:
           docker image inspect qgis/qgis:4.4-resolute --format '{{json .RepoDigests}}'
           mkdir -p results
           docker run --rm -e QT_QPA_PLATFORM=offscreen -e QGIS_PREFIX_PATH=/usr \
-            -e SUITES -v "$PWD:/src:ro" -v "$PWD/results:/results" -w /src qgis/qgis:4.4-resolute \
+            -e SUITES -v "$PWD:/src" -v "$PWD/results:/results" -w /src qgis/qgis:4.4-resolute \
             bash -lc '
               set -o pipefail
               python3 -c "from qgis.core import Qgis; print(Qgis.QGIS_VERSION); assert Qgis.QGIS_VERSION.startswith(\"4.4.0\")" || exit 1

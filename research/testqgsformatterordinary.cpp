@@ -68,7 +68,8 @@ private slots:
       for ( int i = 1; i <= size; ++i )
       {
         QgsFeature feature( dictionary->fields() );
-        feature.setAttributes( QgsAttributes { QVariant( i ), QVariant( u"label_%1"_s.arg( i ) ) } );
+        feature.setAttribute( u"id"_s, i );
+        feature.setAttribute( u"label"_s, u"label_%1"_s.arg( i ) );
         rows.append( feature );
       }
       QVERIFY( dictionary->dataProvider()->addFeatures( rows ) );

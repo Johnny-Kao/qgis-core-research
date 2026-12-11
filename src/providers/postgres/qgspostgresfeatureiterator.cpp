@@ -296,6 +296,12 @@ bool QgsPostgresFeatureIterator::fetchFeature( QgsFeature &feature )
       QgsDebugMsgLevel( u"fetching %1 features."_s.arg( mFeatureQueueSize ), 4 );
 
       lock();
+      if ( mConn->transactionCursorMissing( mCursorName ) )
+      {
+        unlock();
+        close();
+        return false;
+      }
 
       QgsDatabaseQueryLogWrapper logWrapper { fetch, mSource->mConnInfo, u"postgres"_s, u"QgsPostgresFeatureIterator"_s, QGS_QUERY_LOG_ORIGIN };
 
@@ -438,7 +444,17 @@ bool QgsPostgresFeatureIterator::rewind()
 
   // move cursor to first record
 
-  mConn->LoggedPQexecNR( "QgsPostgresFeatureIterator", u"move absolute 0 in %1"_s.arg( mCursorName ) );
+  lock();
+  if ( mConn->transactionCursorMissing( mCursorName ) )
+  {
+    unlock();
+    close();
+    return false;
+  }
+  const bool success = mConn->LoggedPQexecNR( "QgsPostgresFeatureIterator", u"move absolute 0 in %1"_s.arg( mCursorName ) );
+  unlock();
+  if ( !success )
+    return false;
   mFeatureQueue.clear();
   mFetched = 0;
   mLastFetch = false;

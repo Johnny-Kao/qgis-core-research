@@ -1608,6 +1608,16 @@ bool QgsPostgresConn::openCursor( const QString &cursorName, const QString &sql 
   return LoggedPQexecNR( "QgsPostgresConn", u"%1DECLARE %2 BINARY CURSOR%3 FOR %4"_s.arg( preStr, cursorName, !mTransaction ? QString() : u" WITH HOLD"_s, sql ) );
 }
 
+bool QgsPostgresConn::transactionCursorMissing( const QString &cursorName )
+{
+  QMutexLocker locker( &mLock );
+  if ( !mTransaction || ::PQtransactionStatus( mConn ) != PQTRANS_INTRANS )
+    return false;
+
+  QgsPostgresResult result( PQexec( u"SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %1"_s.arg( quotedValue( cursorName ) ), true, false ) );
+  return result.PQresultStatus() == PGRES_TUPLES_OK && result.PQntuples() == 0;
+}
+
 bool QgsPostgresConn::closeCursor( const QString &cursorName )
 {
   QMutexLocker locker( &mLock ); // to protect access to mOpenCursors
@@ -1618,6 +1628,9 @@ bool QgsPostgresConn::closeCursor( const QString &cursorName )
     QgsDebugMsgLevel( u"Committing read-only transaction"_s, 4 );
     postStr = u";COMMIT"_s;
   }
+
+  if ( transactionCursorMissing( cursorName ) )
+    return true;
 
   if ( !LoggedPQexecNR( u"QgsPostgresConn"_s, u"CLOSE %1%2"_s.arg( cursorName, postStr ) ) )
     return false;

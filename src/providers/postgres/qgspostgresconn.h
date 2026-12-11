@@ -316,6 +316,7 @@ class QgsPostgresConn : public QObject
     //! cursor handling
     bool openCursor( const QString &cursorName, const QString &declare );
     bool closeCursor( const QString &cursorName );
+    bool transactionCursorMissing( const QString &cursorName );
 
     QString uniqueCursorName();
 

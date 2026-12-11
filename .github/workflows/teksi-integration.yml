@@ -1,0 +1,83 @@
+name: Independent QGIS - TEKSI integration
+on:
+  push:
+    branches: [independent/qgis-4.4.0-cursor-fix]
+    paths: ['.github/workflows/teksi-integration.yml', 'integration/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 330
+    env:
+      PGSERVICE: pg_tww
+      DB_NAME: tww
+      COMPOSE_FILE: docker-compose.yml:docker-compose.integration.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qgis/QGIS
+          ref: 07cadf6f102c52615dc1e9d66c024da370365889
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/teksi-wastewater-research
+          ref: 8e7cc0bdbe6d2bea46503832eb18911f0b655b7b
+          path: teksi
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare runner disk
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - name: Build dependency image
+        run: docker build --build-arg DISTRO_VERSION=26.04 -f upstream/.docker/qgis3-ubuntu-qt6-build-deps.dockerfile -t qgis-teksi-deps upstream
+      - name: Prepare official TEKSI fixture
+        working-directory: teksi
+        run: |
+          cp .env.example .env
+          printf 'services:\n  db:\n    image: postgis/postgis:14-3.3\n' > docker-compose.integration.yml
+          ./plugin/scripts/download-interlis-libs.sh
+          cp ../integration/test_issue1260_integration.py plugin/tests/qgis/
+          docker compose -p teksi-integration up -d db
+          timeout 120s bash -c 'until docker compose -p teksi-integration exec -T db pg_isready -h 127.0.0.1 -U postgres; do sleep 2; done'
+      - name: Build independent PyQGIS with GUI and analysis libraries
+        run: |
+          mkdir -p results
+          docker run -d --name qgis-teksi-runtime --network teksi-integration_default \
+            -v "$PWD/upstream:/root/QGIS" -v "$PWD/teksi:/usr/src" \
+            -v "$PWD/src/providers/postgres:/overlay:ro" -v "$PWD/integration:/integration:ro" \
+            -v "$PWD/results:/results" qgis-teksi-deps sleep infinity
+          docker exec qgis-teksi-runtime bash /integration/build.sh
+      - name: Baseline TEKSI database and tests
+        working-directory: teksi
+        run: |
+          docker compose -p teksi-integration exec -T db dropdb -U postgres --if-exists tww
+          docker compose -p teksi-integration exec -T db createdb -U postgres tww
+          docker compose -p teksi-integration run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker exec qgis-teksi-runtime bash /integration/run.sh baseline
+      - name: Reset database and test fixed source
+        working-directory: teksi
+        run: |
+          docker compose -p teksi-integration exec -T db dropdb -U postgres --if-exists tww
+          docker compose -p teksi-integration exec -T db createdb -U postgres tww
+          docker compose -p teksi-integration run --rm pum -p pg_tww -d datamodel install -p SRID 2056
+          docker exec qgis-teksi-runtime bash /integration/run.sh fixed
+      - name: Database diagnostics
+        if: always()
+        working-directory: teksi
+        run: docker compose -p teksi-integration logs --no-color db > ../results/database.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: teksi-integration-evidence
+          path: results/
+          if-no-files-found: warn

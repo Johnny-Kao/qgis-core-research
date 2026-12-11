@@ -164,8 +164,10 @@ def committed_fingerprint():
         "tww_od.reach", "tww_od.reach_point", "tww_od.wastewater_networkelement",
         "tww_od.wastewater_structure", "tww_od.channel", "tww_od.catchment_area",
     ]
+    # PostgreSQL composite text uses the native geometry output (EWKB),
+    # including curved geometries unsupported by the GeoJSON conversion.
     return tuple(DatabaseUtils.fetchone(
-        "SELECT count(*), md5(coalesce(string_agg(md5(to_jsonb(t)::text), '' "
+        "SELECT count(*), md5(coalesce(string_agg(md5(t::text), '' "
         f"ORDER BY obj_id), '')) FROM {table} AS t"
     ) for table in tables)
 
